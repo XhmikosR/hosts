@@ -4,4 +4,3 @@
 *.bat text eol=crlf
 
 *.py linguist-detectable=true
-*.nb linguist-detectable=false
