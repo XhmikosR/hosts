@@ -49,6 +49,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+          cache-dependency-path: requirements*.txt
 
       - name: Print versions
         run: |
@@ -56,7 +57,7 @@ jobs:
           pip --version
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
 
       - name: Run lint
         run: flake8

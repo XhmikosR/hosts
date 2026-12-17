@@ -59,6 +59,7 @@
               (python3.withPackages (
                 pythonPackages: with pythonPackages; [
                   flake8
+                  matplotlib
                   requests
                 ]
               ))
