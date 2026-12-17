@@ -5,17 +5,17 @@
 # base:    stats.out from readmeData.json at every tag, and
 #          hosts_file_size_history.png
 # sources: <folder>/stats.out from every version of each hosts file, and
-#          <folder>/stats.png. The domains are counted with rh
-#          (https://github.com/StevenBlack/rhosts).
+#          <folder>/stats.png. The domains are counted the way rh
+#          (https://github.com/StevenBlack/rhosts) counts them.
 
 import argparse
+import hashlib
+import inspect
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -128,15 +128,9 @@ def collect_base():
 
 
 def check_sources():
-    """Return the path of rh, after checking that the sources can be counted."""
-
-    rh = shutil.which("rh")
-    if not rh:
-        raise StatsError("rh not found in PATH")
     # A shallow clone would silently cut the history short
     if git("rev-parse", "--is-shallow-repository").strip() == b"true":
         raise StatsError("shallow clone, run git fetch --unshallow first")
-    return os.path.abspath(rh)
 
 
 def source_folders():
@@ -144,20 +138,44 @@ def source_folders():
     return [Path(os.fsdecode(path)).parent.as_posix() for path in hosts if path]
 
 
-def load_cache(cache, rh_id):
+def count_domains(content):
+    """
+    Count the unique domains in a hosts file, like rh -q. The cache is keyed
+    on the source of this function, so everything that changes the count
+    belongs in here.
+    """
+
+    def is_domain(name):
+        # rh only checks the dots and lengths, not the characters
+        if "." not in name or ".." in name:
+            return False
+        name = name.removesuffix(".")
+        return len(name.encode()) <= 253 and all(len(label.encode()) <= 63 for label in name.split("."))
+
+    # Raises on a file that isn't UTF-8, like rh
+    text = re.sub(r"#[^\n]*", "", content.decode())
+    # Unicode White_Space, like Rust's split_whitespace. str.split() would
+    # also split on \x1c-\x1f.
+    names = set(re.split("[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+", text))
+    # The names rh skips that would pass is_domain()
+    names -= {"0.0.0.0", "127.0.0.1", "255.255.255.255", "localhost.localdomain"}
+    return sum(1 for name in names if is_domain(name))
+
+
+def load_cache(cache, count_id):
     """
     Read the "count blob" lines from the cache, so each version of a hosts
-    file is only counted once. The first line names the rh binary, a
-    different rh starts over. The count comes first so a cut-off line ends up
+    file is only counted once. The first line identifies count_domains(), a
+    change to it starts over. The count comes first so a cut-off line ends up
     with a short blob id, which is skipped.
     """
 
     cache.seek(0)
     text = cache.read()
     lines = text.split("\n")
-    if lines[0] != rh_id:
+    if lines[0] != count_id:
         cache.truncate(0)
-        cache.write(rh_id + "\n")
+        cache.write(count_id + "\n")
         cache.flush()
         return {}
 
@@ -171,7 +189,7 @@ def load_cache(cache, rh_id):
     return counts
 
 
-def source_rows(folder, rh, counts, cache, cat, scratch):
+def source_rows(folder, counts, cache, cat):
     hosts = f"{folder}/hosts"
 
     # "tree date" for every commit that touched the hosts file
@@ -201,34 +219,26 @@ def source_rows(folder, rh, counts, cache, cat, scratch):
         objtype, content = cat.get(oid)
         if objtype != "blob":
             raise StatsError(f"can't read {oid} for {hosts} at {day}")
-        # rh only reads from a path, and Windows has no /dev/stdin
-        scratch.write_bytes(content)
-        domains = subprocess.run(
-            [rh, "-q", "-m", scratch], cwd=ROOT, stdout=subprocess.PIPE, check=True
-        ).stdout.decode().strip()
-        if not COUNT_RE.fullmatch(domains):
-            raise StatsError(f"rh printed {domains!r} for {hosts} at {day}")
+        try:
+            domains = count_domains(content)
+        except UnicodeDecodeError as e:
+            raise StatsError(f"{hosts} at {day}: {e}") from None
         cache.write(f"{domains} {oid}\n")
         cache.flush()
-        counts[oid] = int(domains)
+        counts[oid] = domains
         print(f"{folder} {day} {domains}", file=sys.stderr)
 
     return [(date.fromisoformat(day), counts[oid]) for oid, day in versions]
 
 
-def collect_sources(rh, updated):
+def collect_sources(updated):
     cache_path = ROOT / git("rev-parse", "--git-path", "sourcestats-cache").decode().rstrip("\n")
-    rh_id = "rh " + git("hash-object", "--no-filters", "--", rh).decode().strip()
+    count_id = "count " + hashlib.sha256(inspect.getsource(count_domains).encode()).hexdigest()
 
-    with (
-        open(cache_path, "a+", encoding="utf-8", newline="") as cache,
-        CatFile() as cat,
-        tempfile.TemporaryDirectory() as tmp,
-    ):
-        counts = load_cache(cache, rh_id)
-        scratch = Path(tmp) / "hosts"
+    with open(cache_path, "a+", encoding="utf-8", newline="") as cache, CatFile() as cat:
+        counts = load_cache(cache, count_id)
         for folder in source_folders():
-            rows = source_rows(folder, rh, counts, cache, cat, scratch)
+            rows = source_rows(folder, counts, cache, cat)
             write_rows(ROOT / folder / "stats.out", rows)
             plot_source(folder, rows, updated)
 
@@ -346,8 +356,9 @@ def main():
     do_sources = args.which in ("all", "sources")
 
     try:
-        # Check before the base stats so a missing rh fails fast
-        rh = check_sources() if do_sources and not args.plot_only else None
+        # Check before the base stats so a shallow clone fails fast
+        if do_sources and not args.plot_only:
+            check_sources()
 
         if do_base:
             rows = read_rows(ROOT / "stats.out") if args.plot_only else collect_base()
@@ -361,7 +372,7 @@ def main():
                     continue
                 plot_source(folder, read_rows(path), updated)
         elif do_sources:
-            collect_sources(rh, updated)
+            collect_sources(updated)
     except (StatsError, subprocess.CalledProcessError, ValueError) as e:
         sys.exit(f"Error: {e}")
 
